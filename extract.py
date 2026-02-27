@@ -354,7 +354,12 @@ def main_init():
 
     # Require a command
     if not args.command:
-        parser.error('Please specify a command: dump, import')
+        parser.error('Please specify a command: dump, prep, import')
+
+    if args.command == 'prep':
+        has_filter = args.issues or args.labels or args.exclude_labels or args.author
+        if not has_filter:
+            parser.error('prep requires at least one issue filter (--issue, --label, --exclude-labels, or --author)')
 
     # Handle verbose flag
     if args.verbose:
