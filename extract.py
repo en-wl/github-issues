@@ -11,6 +11,8 @@ import argparse
 import json
 import logging
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import os
@@ -431,6 +433,7 @@ if __name__ == '__main__':
                     groups[final_section].append((num, group))
         nums = sorted(nums)
 
+        preview_outputs = {}
         for section in ('signature', 'extra'):
             fn = f"scowl/data/{section}.new"
             with contextlib.suppress(FileNotFoundError):
@@ -452,7 +455,172 @@ if __name__ == '__main__':
                 if ret.returncode != 0:
                     continue
             with open(fn, 'rb') as f:
-                subprocess.run((*scowl_cmd, '--adj-pos=skip', '--preview'), stdin=f)
+                result = subprocess.run((*scowl_cmd, '--adj-pos=skip', '--preview'),
+                                        stdin=f, capture_output=True, text=True)
+            preview_outputs[section] = result.stdout
+            print(result.stdout, end='')
+
+        # --- SCOWL-status report ---
+        os.makedirs('tmp', exist_ok=True)
+        empty_db = os.path.join('tmp', 'empty.db')
+        if not os.path.exists(empty_db):
+            subprocess.run(('scowl/scowl', '--db', empty_db, 'init-db'), check=True)
+        tmp_db = os.path.join('tmp', 'preview.db')
+        shutil.copy2(empty_db, tmp_db)
+
+        for section, output in preview_outputs.items():
+            if output.strip():
+                subprocess.run(('scowl/scowl', '--db', tmp_db, 'merge', '--no-post'),
+                               input=f"#:: merge\n\n{output}", text=True, check=True)
+
+        conn = sqlite3.connect(tmp_db)
+
+        new_group_ids = [r[0] for r in conn.execute(
+            "SELECT DISTINCT group_id FROM scowl_data WHERE tag IN ('[e]', '[s]')"
+        ).fetchall()]
+
+        # size_groups[new_size][category] = [gi, ...]
+        # categories: 'all_core', 'all_prev', 'all_other', 'some', 'prev_considered'
+        size_groups = defaultdict(lambda: defaultdict(list))
+
+        for gid in new_group_ids:
+            base_pos = conn.execute(
+                "SELECT base_pos FROM groups WHERE group_id = ?", (gid,)
+            ).fetchone()[0]
+
+            lemma = conn.execute(
+                "SELECT word FROM words WHERE group_id = ? AND word_id = lemma_id "
+                "ORDER BY word_id LIMIT 1", (gid,)
+            ).fetchone()[0]
+
+            word_rows = conn.execute(
+                "SELECT word, pos FROM words WHERE group_id = ? ORDER BY word_id",
+                (gid,)
+            ).fetchall()
+            seen = set()
+            all_words = []
+            word_poses = {}
+            for word, pos in word_rows:
+                if word not in seen:
+                    seen.add(word)
+                    all_words.append(word)
+                    word_poses[word] = set()
+                word_poses[word].add(pos)
+
+            word_in_scowl = {}
+            word_prev = {}
+            word_is_poss = {}
+            word_new_size = {}
+
+            for word in all_words:
+                poses = word_poses[word]
+                word_is_poss[word] = all(p.endswith('p') for p in poses)
+
+                new_size_row = conn.execute(
+                    "SELECT MIN(size) FROM scowl_ "
+                    "WHERE word = ? AND tag IN ('[e]', '[s]')", (word,)
+                ).fetchone()
+                new_size = new_size_row[0] if new_size_row and new_size_row[0] is not None else None
+                word_new_size[word] = new_size
+
+                word_in_scowl[word] = conn.execute(
+                    "SELECT DISTINCT size, tag FROM scowl_ "
+                    "WHERE word = ? AND tag NOT IN ('[e]', '[s]') AND size <= ? "
+                    "ORDER BY size, tag", (word, new_size)
+                ).fetchall() if new_size else []
+
+                word_prev[word] = conn.execute(
+                    "SELECT DISTINCT size, tag FROM scowl_ "
+                    "WHERE word = ? AND tag IN ('[e0]', '[s0]') AND size > ? "
+                    "ORDER BY size, tag", (word, new_size)
+                ).fetchall() if new_size else []
+
+            non_poss = [w for w in all_words if not word_is_poss[w]]
+            np_with_size = [w for w in non_poss if word_new_size[w] is not None]
+            if not np_with_size:
+                continue
+            group_new_size = min(word_new_size[w] for w in np_with_size)
+
+            np_in_scowl = [w for w in non_poss if word_in_scowl[w]]
+            np_prev = [w for w in non_poss if not word_in_scowl[w] and word_prev[w]]
+            np_new = [w for w in non_poss if not word_in_scowl[w] and not word_prev[w]]
+
+            gi = {
+                'base_pos': base_pos, 'lemma': lemma, 'words': all_words,
+                'word_in_scowl': word_in_scowl, 'word_prev': word_prev,
+                'word_is_poss': word_is_poss,
+            }
+
+            if np_new:
+                if np_in_scowl or np_prev:
+                    size_groups[group_new_size]['some'].append(gi)
+            elif np_in_scowl:
+                all_entries = set()
+                for w in non_poss:
+                    all_entries.update(word_in_scowl[w])
+                tags = {t for _, t in all_entries}
+                has_core = '' in tags
+                has_prev = tags & {'[e0]', '[s0]'}
+                if has_core:
+                    size_groups[group_new_size]['all_core'].append(gi)
+                elif has_prev:
+                    size_groups[group_new_size]['all_prev'].append(gi)
+                else:
+                    size_groups[group_new_size]['all_other'].append(gi)
+            elif np_prev:
+                size_groups[group_new_size]['prev_considered'].append(gi)
+
+        conn.close()
+
+        def _fmt_entries(entries):
+            parts = []
+            for size, tag in entries:
+                if tag == '':
+                    parts.append(f"{size} (core)")
+                elif tag in ('[e0]', '[s0]'):
+                    parts.append(f"{size} (prev issue)")
+                else:
+                    parts.append(f"{size} {tag}")
+            return ', '.join(parts)
+
+        if size_groups:
+            print("\n*** SCOWL status report ***")
+
+            cat_headers = [
+                ('all_core',  'All words already in SCOWL: core (skip)'),
+                ('all_prev',  'All words already in SCOWL: prev issue (skip)'),
+                ('all_other', 'All words already in SCOWL: other sources (keep)'),
+                ('some',      'Some words already in SCOWL (needs review)'),
+                ('prev_considered', 'Previously considered'),
+            ]
+
+            for new_size in sorted(size_groups):
+                cats = size_groups[new_size]
+                for cat_key, cat_label in cat_headers:
+                    groups = cats.get(cat_key)
+                    if not groups:
+                        continue
+                    print(f"\n--- New size {new_size}: {cat_label} ---\n")
+                    for gi in sorted(groups, key=lambda g: g['lemma'].lower()):
+                        words_str = ', '.join(gi['words'])
+                        print(f"  {gi['lemma']} <{gi['base_pos']}>: {words_str}")
+                        if cat_key.startswith('all_') or cat_key == 'prev_considered':
+                            entries = set()
+                            src = 'word_in_scowl' if cat_key.startswith('all_') else 'word_prev'
+                            for w in gi['words']:
+                                if not gi['word_is_poss'][w]:
+                                    entries.update(gi[src][w])
+                            label = 'in SCOWL at' if cat_key.startswith('all_') else 'at'
+                            print(f"    {label} {_fmt_entries(sorted(entries))}")
+                        else:
+                            for w in gi['words']:
+                                if gi['word_in_scowl'][w]:
+                                    print(f"    {w}: in SCOWL at {_fmt_entries(gi['word_in_scowl'][w])}")
+                                elif gi['word_prev'][w]:
+                                    print(f"    {w}: previously considered at {_fmt_entries(gi['word_prev'][w])}")
+                                else:
+                                    print(f"    {w}: NEW")
+                        print()
 
         print("\n***")
         if len(nums) == 1:
